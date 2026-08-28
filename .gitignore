@@ -22,3 +22,6 @@ todos.json
 # Development artifacts
 PLAN.md
 TODO.md
+
+# local R2 emulation shadow + test artifacts
+documents/
