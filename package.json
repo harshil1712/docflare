@@ -53,6 +53,11 @@
 		"vite": "^7.1.7",
 		"vite-tsconfig-paths": "^5.1.4",
 		"vitest": "^3.0.5",
-		"wrangler": "^4.71.0"
+		"wrangler": "^4.127.1"
+	},
+	"allowScripts": {
+		"workerd@1.20260301.1": true,
+		"esbuild@0.28.2": true,
+		"esbuild@0.28.1": true
 	}
 }
