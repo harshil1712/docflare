@@ -207,3 +207,41 @@ before vision is the next optimization. Cost: ~114 neurons per scanned page (fre
 - [ ] Tier-2 dependency majors (ai@7, agents@0.22, @cloudflare/ai-chat@0.11, kumo@2, vite@8,
       vitest@4) — one at a time, gates between
 - [ ] R2 page-level cache + concurrency cap for multi-page scans
+
+---
+
+## Milestone 4 — No fallbacks + every dependency current (2026-08-29)
+
+**Decision: no fallback backends.** The toMarkdown fallback tier and the planned
+`OCR_BACKEND_URL` escape hatch are gone. The router's answer is final: classify → native
+extract → vision OCR. Pages whose pixels can't be reached (exotic encodings like CCITT/JBIG2)
+get a note in the per-page provenance instead of silently round-tripping to a third party.
+`method` union shrank to `"native" | "vision-ocr"`.
+
+**The dependency majors — done in gated batches, one commit each:**
+
+| Batch | Packages | Notes |
+|---|---|---|
+| Tooling | vite 7→**8**, vitest 3→**4**, @vitejs/plugin-react 5→**6**, devtools, types/node 26 | build dropped to ~0.6s |
+| AI/runtime | ai 6→**7**, @ai-sdk/react 3→**4**, workers-ai-provider 4, @cloudflare/ai-chat 0.1.8→**0.11**, agents 0.7→**0.22** + required peers (@ai-sdk/{anthropic,google,openai,provider}@4, zod@4) | typecheck survived untouched — the APIs we use are stable |
+| UI | @cloudflare/kumo 1→**2** (+ new echarts peer) | |
+| Compiler | typescript 5.9→**7.0** (the Go-native rewrite) | tsconfig: `baseUrl` removed — paths resolve relative to the tsconfig now |
+
+`npm outdated` after: **empty**.
+
+Two war stories from the batch:
+
+1. **`agents@0.22` ships imports it doesn't declare** — its client bundle imports
+   `@modelcontextprotocol/client` and `@modelcontextprotocol/sdk/types.js`, neither of which is
+   in its dependencies or peerDependencies. Vite 8 (rolldown) refuses to guess. Fixed by
+   installing both explicitly. Filed-worthy upstream bug.
+2. **vite 8 changes `.wasm` import semantics twice over**: static imports become WASM-ESM
+   instances (requires glue JS that wasm-bindgen packages don't ship — breaks node/vitest), and
+   dynamic imports compile at runtime — which **workerd forbids** ("Wasm code generation
+   disallowed by embedder"). Caught by the post-migration smoke test: upload 500'd with that
+   exact error. Fix: keep the static import (bundler-native on Workers, zero codegen) and alias
+   the specifier in vitest to a shim that exports the resolved file path, so node reads the
+   bytes itself.
+
+**Smoke test after all majors** (real app, vite dev, the same scanned certificate):
+`method: "vision-ocr"`, `status: "indexed"`, AI Search sync triggered. Pipeline intact.
