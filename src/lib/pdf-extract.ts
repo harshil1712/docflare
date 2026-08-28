@@ -11,35 +11,30 @@
  * encodings) get a note, not a fallback service.
  */
 
+import wasmModule from "@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm";
 import { classifyPdf, processPdf, initSync } from "@firecrawl/pdf-inspector-wasm";
 import { EXTRACTION } from "./config";
 import { extractPageImages } from "./pdf-images";
 import { transcribePage } from "./vision";
 
 /**
- * Initialize the WASM classifier per runtime:
- * - Cloudflare Workers: dynamic-import the .wasm (wrangler bundles it as a Module)
- * - Node/vitest: read the wasm file from node_modules and feed bytes to initSync
- *   (vite ≥8 treats static .wasm imports as WASM-ESM instances, which breaks tests)
+ * Initialize the WASM classifier. The static .wasm import is bundler-native on
+ * Workers (no runtime codegen — workerd forbids it). In node/vitest the
+ * specifier is aliased (vitest.config) to a stub exporting the wasm file path,
+ * so we read the bytes and hand them to initSync.
  */
-let wasmReady: Promise<void> | null = null;
+async function initWasm() {
+	if (typeof wasmModule === "string") {
+		const { readFile } = await import("node:fs/promises");
+		initSync({ module: await readFile(wasmModule) });
+	} else {
+		initSync({ module: wasmModule });
+	}
+}
 
+let wasmReady: Promise<void> | null = null;
 function ensureWasm(): Promise<void> {
-	wasmReady ??= (async () => {
-		const isWorkers =
-			typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers";
-		if (isWorkers) {
-			const wasm = await import("@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm");
-			initSync({ module: wasm as unknown as WebAssembly.Module });
-		} else {
-			const { readFile } = await import("node:fs/promises");
-			const { createRequire } = await import("node:module");
-			const wasmPath = createRequire(import.meta.url).resolve(
-				"@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm",
-			);
-			initSync({ module: await readFile(wasmPath) });
-		}
-	})();
+	wasmReady ??= (async () => initWasm())();
 	return wasmReady;
 }
 
