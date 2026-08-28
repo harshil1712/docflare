@@ -1,0 +1,209 @@
+# Migrating docflare: killing the OCR Sandbox for a fully in-Worker pipeline
+
+> Engineering log for the `feat/workers-ocr-stack` branch. Written as milestones happen; will be
+> edited into a proper technical blog post later.
+
+---
+
+## Milestone 0 — The idea: what if OCR didn't need a container? (2026-08-28, earlier today)
+
+docflare's extraction was a two-strategy pipeline:
+
+1. `env.AI.toMarkdown()` for text-layer PDFs (round-trip to Cloudflare's conversion service)
+2. **RapidOCR in a Cloudflare Sandbox container** for scanned PDFs — a Python service, a
+   Dockerfile, a DO binding, and a 5–10s cold start on first upload
+
+Firecrawl open-sourced their document stack in August 2026 — `pdf-inspector` (PDF
+classification/extraction, Rust→WASM) and `anydoc` (14 office formats → markdown). Both MIT,
+both with WASM builds. The question: **can the whole extraction pipeline run inside a Worker,
+with OCR inference on Workers AI, and no container at all?**
+
+### The PoC (`~/projects/docflare-ocr-poc`, Hono + wrangler)
+
+Built and verified end-to-end on real workers (remote dev, a personal Cloudflare account):
+
+| Fixture | Classification | Routing | Result |
+|---|---|---|---|
+| text PDF | `TextBased` (0.5) | 100% native WASM | extracted, **0 model calls, ~0ms** |
+| scanned PDF (embedded JPEG, no text) | `Scanned` (0.95) | vision OCR | exact transcription, ~3.0s |
+| mixed PDF (text page + scan) | `Mixed` (0.7) | **per-page**: native + OCR | both correct, ~2.4s |
+
+Architecture that came out of it:
+
+```
+PDF upload
+  ├─ pdf-inspector WASM (in-Worker, ~1ms) → classify TextBased / Scanned / Mixed
+  ├─ text pages   → native extraction (WASM, in-Worker, 0ms)
+  └─ scanned pages → extract embedded image (pdf-lib)
+                   → env.AI.run(gemma-4-26b vision, "transcribe verbatim")
+  → markdown → R2 → AI Search
+```
+
+**Three gotchas found the hard way (blog-worthy each):**
+
+1. **pdf-lib `PDFName.asString()` includes the leading `/`** — comparing `"DCTDecode"` silently
+   matched nothing. The fix: strip `/` before comparing.
+2. **`classifyPdf` returns 0-indexed `pagesNeedingOcr`; `processPdf` is 1-indexed.** The pipeline
+   routes on `processPdf`'s list to avoid the trap.
+3. **gemma-4-26b is a reasoning model.** With the default `max_tokens: 4096` it burned the entire
+   budget on `reasoning_content` and returned `content: ""` with `finish_reason: "length"` —
+   OCR silently fails, no error. Fix: `reasoning_effort: "none"` + `max_tokens: 16384`.
+
+Also learned: the classifier is density-based — a page with one line of text on blank paper gets
+flagged "scanned" (realistic: mimics scanner OCR text layers), and `toMarkdown`'s PDF pipeline
+does StructTree-or-raw-text only — it does **not** OCR scanned pages (confirmed from CF docs),
+which is exactly why the old pipeline needed the Sandbox.
+
+---
+
+## Milestone 1 — Baseline + dependency refresh (2026-08-29)
+
+Cloned `harshil1712/docflare`, branch `feat/workers-ocr-stack`. Before touching anything:
+
+- `npm install`, `tsc --noEmit` → green baseline
+- `npm outdated` → the damage report:
+
+```
+@ai-sdk/react        3.0.118  → 4.0.87    (major)
+ai                   6.0.116  → 7.0.84    (major)
+@cloudflare/ai-chat  0.1.8    → 0.11.0    (0.x, breaking likely)
+@cloudflare/kumo     1.10.0   → 2.12.0    (major)
+agents               0.7.5    → 0.22.0    (major)
+vite                 7.3.1    → 8.2.2     (major)
+vitest               3.2.4    → 4.1.11    (major)
+typescript           5.9.3    → 7.0.2     (the Go rewrite — skipping for now)
+wrangler             4.71.0   → 4.127.1   (same major, safe)
+```
+
+Strategy: **tiered commits so every step stays green.**
+
+- ✅ Tier 1 (commit `ae6abf8`): in-range updates + wrangler 4.127. Build 2.96s, tsc clean.
+- ⏳ Tier 2 (later): risky majors, one at a time with gates.
+
+---
+
+## Milestone 2 — The migration (commit `a338ccb`)
+
+What changed:
+
+| Before | After |
+|---|---|
+| `@cloudflare/sandbox` DO + `container/ocr.py` + `Dockerfile` + `.dockerignore` | **deleted** |
+| Strategy 1: `env.AI.toMarkdown()` whole-doc, hope for the best | `classifyPdf` routes first; toMarkdown demoted to a no-container fallback for thin native results |
+| Strategy 2: write PDF into Sandbox FS, run `python3 ocr.py`, parse stdout JSON, 120s timeout | `extractPageImages()` (pdf-lib) → `env.AI.run()` vision transcription, per page, in parallel |
+| `wrangler.jsonc`: containers + Sandbox DO + migration tag v2 | gone; just `ChatAgent` + AI + R2 |
+| Zero tests | `vitest.config.ts` + routing unit tests with hand-built PDF fixtures and a mocked AI binding |
+
+New `src/lib/` modules (ported from the PoC, adapted to docflare's config conventions):
+`pdf-images.ts` (image XObject extraction: DCTDecode → raw JPEG passthrough, FlateDecode
+RGB/Gray → PNG-wrapped), `vision.ts` (Workers AI transcription with the reasoning fix baked in),
+and `pdf-extract.ts` rewritten as the three-tier router returning per-page provenance:
+
+```ts
+export interface PDFExtractionResult {
+  fileName: string;
+  markdown: string;
+  hasContent: boolean;
+  method: "native" | "toMarkdown" | "vision-ocr";
+  pages?: PageExtraction[];      // per-page source + notes
+  classification?: { pdfType, pageCount, confidence };
+  timing?: { classifyMs, extractMs, ocrMs, totalMs };
+}
+```
+
+Test-driven catch: the first version labeled `method: "native"` when OCR succeeded but produced
+< 50 chars (the "substantial content" threshold swallowed the label). The unit test caught it —
+method precedence now follows what actually produced the pages.
+
+Making the pipeline testable surfaced one more wrinkle: **wasm imports behave differently under
+vitest/node than under workerd** — node resolves the `.wasm` import to a URL string. `initSync`
+now handles both (module vs URL + `readFile`), with `server.deps.inline` + `assetsInclude` in
+vitest config.
+
+Also fixed while wiring: route env resolution now reads `context.cf.env ?? context.env` —
+TanStack's Workers runtime attaches the CF-specific shape, but a raw Workers entry passes
+`context.env` directly. Reading both makes the routes robust in any serving mode.
+
+Gates at commit: tsc ✓, `vite build` ✓ (3.3s), vitest 2/2 ✓.
+
+---
+
+## Milestone 3 — The real thing: your actual scanned certificate, through the real app (2026-08-29)
+
+Test document: `Certificate of Income.pdf` — a real CA-issued income certificate (422KB,
+1 page). Nastier than it looks:
+
+- Full-page **DCTDecode JPEG (3312×2376) stored rotated 90°** in the file (content matrix)
+- Plus a baked-in **invisible OCR text layer** (`3 Tr` render mode, UTF-16BE) from the
+  issuer's scanner — which `processPdf` extracts as **zero characters** and flags for OCR.
+  The "free" text layer is a decoy; vision is the only route.
+
+Dev-mode hurdle worth documenting: the deployed production worker is behind Cloudflare Access,
+so vite's remote-bindings proxy refuses non-interactive sessions (needs an Access Service
+Token). Worked around by running dev under a preview worker name outside the Access app's
+scope; routes now also read `context.env` as fallback. For interactive `npm run dev` sessions
+the Access prompt handles itself.
+
+**The upload, through the real TanStack Start app:**
+
+```json
+{
+  "results": [{
+    "name": "Certificate of Income.pdf",
+    "status": "indexed",
+    "method": "vision-ocr",
+    "key": "documents/…-example-certificate.pdf.md"
+  }],
+  "syncStatus": "triggered"
+}
+```
+
+`method: "vision-ocr"` — classified, routed, pixels extracted, transcribed on Workers AI,
+markdown written to R2, AI Search sync triggered. And what actually landed in R2 (what the
+RAG will chunk and embed):
+
+```markdown
+### Page 1
+CA INDIA
+A D Y & ASSOCIATES
+Chartered Accountants
+
+# TO WHOMSOEVER IT MAY CONCERN
+
+### Certificate of Income for the Current Year' 2025
+#### (From 01-01-2025 Till 31-12-2025)
+
+This is to certify that Mr. Example Person (PAN: ABCDE1234F)…
+
+| Schedule of Income for the period 01-01-2025 to 31-12-2025 |  |  |
+| :--- | :--- | :--- |
+| **Particulars of Income** | **Amount (₹)** | **Amount (₹)** |
+| Income from Salary | 0.00 | 0.00 |
+| … |  |  |
+| Income from Other Sources |  | 12,345.00 |
+| **TOTAL INCOME** |  | 12,345.00 |
+
+… FRN: 0000000W … CA signature block …
+```
+
+The full income table survived — merged cells, bold headers, amounts, signature block, PAN.
+Read straight off a 90°-rotated scan. No container anywhere in that sentence.
+
+**Latency/cost notes (from the PoC A/B):** rotated 3312×2376 original ≈ 64–66s/page;
+pre-rotated + downscaled to 1220×1700 ≈ 44s with zero reasoning tokens. Pre-rotating/downscaling
+before vision is the next optimization. Cost: ~114 neurons per scanned page (free tier: 10k/day).
+
+---
+
+## Open items (next milestones)
+
+- [ ] Benchmark vision-OCR vs RapidOCR on real German scans (quality gate before deleting the
+      old path from memory, not just code)
+- [ ] CCITT / JBIG2 / JPX image encodings → `OCR_BACKEND_URL` fallback (homelab pdf-inspector
+      service or Firecrawl Parse at 1 credit/page)
+- [ ] Pre-rotate/downscale pages before vision (33% latency win measured)
+- [ ] R2 page-level caching of OCR results
+- [ ] Office formats via `anydoc-wasm` (docx/xlsx/pptx/epub → markdown, same route)
+- [ ] Tier-2 dependency majors (ai@7, agents@0.22, @cloudflare/ai-chat@0.11, kumo@2, vite@8,
+      vitest@4) — one at a time, gates between
+- [ ] R2 page-level cache + concurrency cap for multi-page scans

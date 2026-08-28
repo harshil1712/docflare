@@ -68,10 +68,12 @@ export const Route = createFileRoute('/api/documents')({
 	server: {
 		handlers: {
 			GET: async ({ context }) => {
-				// Type-safe access to the request context
-				type ServerContext = { cf: { env: Env } }
+				// Type-safe access to the request context. TanStack's Workers runtime
+				// attaches the CF-specific shape (context.cf.env); a raw Workers entry
+				// (src/server.ts) passes context.env directly. Read both.
+				type ServerContext = { cf: { env: Env }; env?: Env }
 				const typedContext = context as unknown as ServerContext | undefined
-				const env = typedContext?.cf?.env
+				const env = typedContext?.cf?.env ?? typedContext?.env
 
 				if (!env) {
 					return Response.json(
