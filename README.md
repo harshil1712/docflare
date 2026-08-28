@@ -2,11 +2,11 @@
 
 Chat with your documents. Upload PDFs, ask questions, and get AI-generated answers grounded in your document content.
 
-Built on TanStack Start + Cloudflare Workers with a two-strategy PDF extraction pipeline (fast text extraction for text-layer PDFs, OCR fallback for scanned documents), RAG via Cloudflare AI Search, and streaming chat responses.
+Built on TanStack Start + Cloudflare Workers with a fully in-Worker PDF extraction pipeline (classification + native text extraction via pdf-inspector WASM, vision OCR on Workers AI for scanned pages — no containers), RAG via Cloudflare AI Search, and streaming chat responses.
 
 ## Features
 
-- **Two-strategy PDF extraction**: Fast `env.AI.toMarkdown()` for text-layer PDFs, RapidOCR in a Sandbox container for scanned/image PDFs
+- **In-Worker PDF extraction**: pdf-inspector WASM classifies and routes per page (~1ms); text pages extract natively in-Worker, scanned pages are OCR'd by a Workers AI vision model (gemma-4-26b) — zero containers, zero cold starts
 - **RAG pipeline**: Chunking, embedding, indexing, and retrieval handled by Cloudflare AI Search
 - **Streaming responses**: Real-time AI answers via WebSocket with the Vercel AI SDK
 - **Multi-document support**: Upload multiple PDFs and query across all of them
@@ -21,7 +21,7 @@ Built on TanStack Start + Cloudflare Workers with a two-strategy PDF extraction 
 | Runtime        | Cloudflare Workers                                        |
 | Chat Agent     | `AIChatAgent` Durable Object from `@cloudflare/ai-chat`   |
 | AI SDK         | Vercel AI SDK + `workers-ai-provider`                     |
-| PDF Extraction | Workers AI `toMarkdown()` + RapidOCR in Sandbox container |
+| PDF Extraction | pdf-inspector WASM (classify + native extract) + Workers AI vision OCR |
 | Storage        | Cloudflare R2                                             |
 | RAG            | Cloudflare AI Search (chunking, embedding, retrieval)     |
 | Generation     | Workers AI (`@cf/nvidia/nemotron-3-120b-a12b`)            |
@@ -101,7 +101,7 @@ npm run deploy
 
 1. User uploads PDF via drag-and-drop or file picker
 2. Original PDF stored in R2: `originals/{fileName}`
-3. Text extracted using two-strategy approach
+3. Text extracted in-Worker: classified, text pages extracted natively, scanned pages OCR'd via vision model
 4. Extracted markdown stored in R2: `documents/{fileName}.md`
 5. AI Search indexes the markdown file (automatic sync)
 
@@ -174,7 +174,7 @@ Update `src/lib/config.ts` to change:
 - AI Search has a short indexing delay. The app shows a status indicator while indexing is in progress.
 
 **Scanned PDF returns no text**
-- The OCR fallback (RapidOCR in Sandbox) handles this. First upload will take 5-10 seconds as the Sandbox cold starts.
+- Scanned PDFs are OCR'd by a Workers AI vision model (~10-60s per page depending on size). No containers, no cold starts.
 
 **AI Search API errors**
 - Verify your `AI_SEARCH_API_TOKEN` has the correct permissions (AI Search:read and AI Search:write)

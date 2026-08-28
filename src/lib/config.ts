@@ -34,8 +34,6 @@ export const AI_SEARCH = {
 
 /** Extraction configuration */
 export const EXTRACTION = {
-  /** Minimum content length (excluding metadata) to consider extraction successful */
-  minContentLength: 50,
   /** Workers AI vision model used to OCR scanned pages */
   visionModel: "@cf/google/gemma-4-26b-a4b-it",
   /** Max tokens for vision transcription — reasoning models burn budget fast, so headroom is required */

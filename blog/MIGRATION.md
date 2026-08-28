@@ -89,7 +89,7 @@ What changed:
 | Before | After |
 |---|---|
 | `@cloudflare/sandbox` DO + `container/ocr.py` + `Dockerfile` + `.dockerignore` | **deleted** |
-| Strategy 1: `env.AI.toMarkdown()` whole-doc, hope for the best | `classifyPdf` routes first; toMarkdown demoted to a no-container fallback for thin native results |
+| Strategy 1: `env.AI.toMarkdown()` whole-doc, hope for the best | `classifyPdf` routes first; toMarkdown **removed entirely** (decision: no fallbacks — routing is final) |
 | Strategy 2: write PDF into Sandbox FS, run `python3 ocr.py`, parse stdout JSON, 120s timeout | `extractPageImages()` (pdf-lib) → `env.AI.run()` vision transcription, per page, in parallel |
 | `wrangler.jsonc`: containers + Sandbox DO + migration tag v2 | gone; just `ChatAgent` + AI + R2 |
 | Zero tests | `vitest.config.ts` + routing unit tests with hand-built PDF fixtures and a mocked AI binding |
@@ -199,8 +199,8 @@ before vision is the next optimization. Cost: ~114 neurons per scanned page (fre
 
 - [ ] Benchmark vision-OCR vs RapidOCR on real German scans (quality gate before deleting the
       old path from memory, not just code)
-- [ ] CCITT / JBIG2 / JPX image encodings → `OCR_BACKEND_URL` fallback (homelab pdf-inspector
-      service or Firecrawl Parse at 1 credit/page)
+- [x] ~~CCITT / JBIG2 / JPX fallback backend~~ — **decided against**: no OCR fallback services.
+      Pages with unreachable pixels get a note in the per-page provenance, full stop.
 - [ ] Pre-rotate/downscale pages before vision (33% latency win measured)
 - [ ] R2 page-level caching of OCR results
 - [ ] Office formats via `anydoc-wasm` (docx/xlsx/pptx/epub → markdown, same route)

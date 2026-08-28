@@ -1,14 +1,14 @@
 /**
- * PDF text extraction — three in-Worker strategies, no containers:
+ * PDF text extraction — fully in-Worker, no containers, no fallback backends:
  *
  * 1. Classify (pdf-inspector WASM, ~1ms): TextBased / Scanned / Mixed, per page.
  * 2. Text pages: native extraction (pdf-inspector WASM, in-Worker, 0ms).
- *    Thin results fall back to env.AI.toMarkdown() (network call, no container).
  * 3. Scanned pages: extract the embedded page image (pdf-lib) and OCR it with a
  *    Workers AI vision model (inference on Cloudflare GPUs — stays in-account).
  *
  * Replaces the old two-strategy flow that shipped scanned PDFs to a RapidOCR
- * Sandbox container.
+ * Sandbox container. Pages whose pixels can't be reached (unsupported image
+ * encodings) get a note, not a fallback service.
  */
 
 import wasmModule from "@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm";
@@ -35,7 +35,7 @@ if (typeof wasmModule === "string") {
 
 export interface PageExtraction {
 	page: number;
-	source: "native" | "toMarkdown" | "vision-ocr";
+	source: "native" | "vision-ocr";
 	note?: string;
 }
 
@@ -47,7 +47,7 @@ export interface PDFExtractionResult {
 	/** Whether the extraction returned meaningful content */
 	hasContent: boolean;
 	/** Which extraction strategy produced the final markdown */
-	method: "native" | "toMarkdown" | "vision-ocr";
+	method: "native" | "vision-ocr";
 	/** Per-page provenance (present when the document needed routing) */
 	pages?: PageExtraction[];
 	/** Document-level classification from pdf-inspector */
@@ -89,15 +89,7 @@ export async function extractTextFromPDF(
 	if (native.pagesNeedingOcr.length === 0) {
 		// Pure text PDF — extraction happened entirely in-Worker.
 		markdown = native.markdown ?? "";
-		if (!isSubstantial(markdown)) {
-			// Thin native output: try toMarkdown() before giving up (still no container).
-			const fallback = await tryToMarkdown(env.AI, pdfBytes, fileName);
-			if (fallback && isSubstantial(fallback)) {
-				markdown = fallback;
-				method = "toMarkdown";
-			}
-		}
-		pages.push({ page: 0, source: method });
+		pages.push({ page: 0, source: "native" });
 	} else {
 		// Mixed or scanned: OCR the flagged pages via vision, extract text pages natively.
 		const { images, unsupported } = await extractPageImages(bytes);
@@ -141,16 +133,8 @@ export async function extractTextFromPDF(
 			markdown += `### Page ${result.page}\n\n${result.markdown}\n\n`;
 		}
 
-		// Label by what actually produced the pages; toMarkdown only wins if it
-		// replaced the content because everything above came up thin.
+		// Label by what actually produced the pages.
 		method = ocrResults.some((r) => r.source === "vision-ocr") ? "vision-ocr" : "native";
-		if (!isSubstantial(markdown)) {
-			const fallback = await tryToMarkdown(env.AI, pdfBytes, fileName);
-			if (fallback && isSubstantial(fallback)) {
-				markdown = fallback;
-				method = "toMarkdown";
-			}
-		}
 	}
 
 	markdown = markdown.trim();
@@ -176,32 +160,3 @@ export async function extractTextFromPDF(
 	};
 }
 
-/**
- * Whole-document PDF → markdown via Workers AI toMarkdown().
- * Kept as a no-container fallback for text PDFs the native extractor can't read.
- */
-async function tryToMarkdown(ai: Ai, pdfBytes: ArrayBuffer, fileName: string): Promise<string | null> {
-	try {
-		const results = await ai.toMarkdown([
-			{
-				name: fileName,
-				blob: new Blob([pdfBytes], { type: "application/pdf" }),
-			},
-		]);
-		const result = results[0];
-		if (!result || result.format === "error") return null;
-		return result.data;
-	} catch {
-		return null;
-	}
-}
-
-/** Substantial = beyond metadata/headers, above the configured threshold. */
-function isSubstantial(markdown: string | null): boolean {
-	if (!markdown) return false;
-	const stripped = markdown
-		.replace(/###\s+Page\s+\d+/g, "")
-		.replace(/<!--\s*Page\s+\d+\s*-->/g, "")
-		.trim();
-	return stripped.length >= EXTRACTION.minContentLength;
-}

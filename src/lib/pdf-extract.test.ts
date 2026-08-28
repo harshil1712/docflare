@@ -90,7 +90,6 @@ function mockEnv() {
 				choices: [{ message: { content: "INVOICE #42\n\nTotal: $9.99" } }],
 				usage: { total_tokens: 120 },
 			})),
-			toMarkdown: vi.fn(async () => [{ format: "markdown", data: "" }]),
 		},
 	} as unknown as Parameters<typeof extractTextFromPDF>[0];
 }
@@ -106,7 +105,6 @@ describe("extractTextFromPDF", () => {
 		expect(result.markdown).toContain("text-based test PDF");
 		expect(result.classification?.pdfType).toBe("TextBased");
 		expect(env.AI.run).not.toHaveBeenCalled();
-		expect(env.AI.toMarkdown).not.toHaveBeenCalled();
 	});
 
 	it("routes scanned PDFs to vision OCR via the AI binding", async () => {

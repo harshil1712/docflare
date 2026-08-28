@@ -17,7 +17,7 @@ interface UploadResult {
   key: string;
   status: "indexing" | "indexed" | "failed";
   statusUpdatedAt: number;
-  method?: "native" | "toMarkdown" | "vision-ocr";
+  method?: "native" | "vision-ocr";
   error?: string;
 }
 
