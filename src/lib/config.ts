@@ -36,12 +36,18 @@ export const AI_SEARCH = {
 export const EXTRACTION = {
   /** Minimum content length (excluding metadata) to consider extraction successful */
   minContentLength: 50,
+  /** Workers AI vision model used to OCR scanned pages */
+  visionModel: "@cf/google/gemma-4-26b-a4b-it",
+  /** Max tokens for vision transcription — reasoning models burn budget fast, so headroom is required */
+  visionMaxTokens: 16384,
+  /** Disable reasoning for transcription tasks (a reasoning pass adds latency, not accuracy) */
+  visionReasoningEffort: "none" as const,
+  /** Safety cap: max scanned pages OCR'd per document */
+  maxOcrPages: 20,
 } as const;
 
 /** Timeout configuration (in milliseconds) */
 export const TIMEOUTS = {
-  /** OCR sandbox execution timeout */
-  ocr: 120_000,
   /** Document indexing window - how long to show "indexing" status */
   indexingWindowMs: 90_000,
   /** Delayed indexing window - when to mark as "delayed" */

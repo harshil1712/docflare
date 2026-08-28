@@ -1,4 +1,3 @@
-import type { Sandbox } from "@cloudflare/sandbox";
 import { createFileRoute } from "@tanstack/react-router";
 import { triggerAISearchSync } from "../../lib/ai-search-sync";
 import {
@@ -18,7 +17,7 @@ interface UploadResult {
   key: string;
   status: "indexing" | "indexed" | "failed";
   statusUpdatedAt: number;
-  method?: "toMarkdown" | "ocr-fallback";
+  method?: "native" | "toMarkdown" | "vision-ocr";
   error?: string;
 }
 
@@ -36,7 +35,7 @@ function buildDocumentKey(fileName: string, suffix: string): string {
 
 async function processSingleFile(
   file: File,
-  env: Env & { AI: Ai; Sandbox: DurableObjectNamespace<Sandbox> },
+  env: Env,
 ): Promise<UploadResult> {
   const statusUpdatedAt = Date.now();
   const originalKey = `${R2_PATHS.originals}${buildDocumentKey(file.name, "")}`;
@@ -162,7 +161,7 @@ export const Route = createFileRoute("/api/upload")({
 
         // Process files concurrently for better performance
         const filePromises = files.map((file) =>
-          processSingleFile(file, env as Env & { AI: Ai; Sandbox: DurableObjectNamespace<Sandbox> }),
+          processSingleFile(file, env),
         );
 
         const settled = await Promise.allSettled(filePromises);

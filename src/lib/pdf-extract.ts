@@ -1,128 +1,207 @@
 /**
- * PDF text extraction with two strategies:
+ * PDF text extraction — three in-Worker strategies, no containers:
  *
- * 1. Primary: env.AI.toMarkdown() — works for text-layer PDFs (free, fast)
- * 2. Fallback: RapidOCR (ONNX Runtime) via Sandbox container — for scanned
- *    PDFs where toMarkdown returns empty content. Accurate character-level
- *    OCR with no LLM hallucination.
+ * 1. Classify (pdf-inspector WASM, ~1ms): TextBased / Scanned / Mixed, per page.
+ * 2. Text pages: native extraction (pdf-inspector WASM, in-Worker, 0ms).
+ *    Thin results fall back to env.AI.toMarkdown() (network call, no container).
+ * 3. Scanned pages: extract the embedded page image (pdf-lib) and OCR it with a
+ *    Workers AI vision model (inference on Cloudflare GPUs — stays in-account).
+ *
+ * Replaces the old two-strategy flow that shipped scanned PDFs to a RapidOCR
+ * Sandbox container.
  */
 
-import type { Sandbox } from "@cloudflare/sandbox";
+import wasmModule from "@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm";
+import { classifyPdf, processPdf, initSync } from "@firecrawl/pdf-inspector-wasm";
 import { EXTRACTION } from "./config";
-import { ocrPDF } from "./ocr-sandbox";
+import { extractPageImages } from "./pdf-images";
+import { transcribePage } from "./vision";
+
+// Initialize the WASM classifier. Under workerd/vite the import is a
+// WebAssembly.Module; under vitest/node it resolves to an asset URL string
+// (root-relative like "/node_modules/..." or a file URL).
+if (typeof wasmModule === "string") {
+	const { readFile } = await import("node:fs/promises");
+	const { fileURLToPath } = await import("node:url");
+	const { resolve } = await import("node:path");
+	const wasmPath = wasmModule.startsWith("file:")
+		? fileURLToPath(wasmModule)
+		: resolve(process.cwd(), wasmModule.startsWith("/") ? "." + wasmModule : wasmModule);
+	const wasmBytes = await readFile(wasmPath);
+	initSync({ module: wasmBytes });
+} else {
+	initSync({ module: wasmModule });
+}
+
+export interface PageExtraction {
+	page: number;
+	source: "native" | "toMarkdown" | "vision-ocr";
+	note?: string;
+}
 
 export interface PDFExtractionResult {
-  fileName: string;
-  markdown: string;
-  /** Number of characters in the extracted text */
-  length: number;
-  /** Whether the extraction returned meaningful content */
-  hasContent: boolean;
-  /** Which extraction strategy was used */
-  method: "toMarkdown" | "ocr-fallback";
+	fileName: string;
+	markdown: string;
+	/** Number of characters in the extracted text */
+	length: number;
+	/** Whether the extraction returned meaningful content */
+	hasContent: boolean;
+	/** Which extraction strategy produced the final markdown */
+	method: "native" | "toMarkdown" | "vision-ocr";
+	/** Per-page provenance (present when the document needed routing) */
+	pages?: PageExtraction[];
+	/** Document-level classification from pdf-inspector */
+	classification?: {
+		pdfType: string;
+		pageCount: number;
+		confidence: number;
+	};
+	/** Wall-clock timing per stage (ms) */
+	timing?: { classifyMs: number; extractMs: number; ocrMs: number; totalMs: number };
 }
 
-/**
- * Extract text from a PDF. Tries toMarkdown() first (fast, free).
- * Falls back to RapidOCR in a Sandbox container for scanned PDFs.
- */
+interface ExtractionEnv {
+	AI: Ai;
+}
+
 export async function extractTextFromPDF(
-  env: { AI: Ai; Sandbox: DurableObjectNamespace<Sandbox> },
-  pdfBytes: ArrayBuffer,
-  fileName: string,
+	env: ExtractionEnv,
+	pdfBytes: ArrayBuffer,
+	fileName: string,
 ): Promise<PDFExtractionResult> {
-  // Strategy 1: Try toMarkdown() directly on the PDF
-  const directResult = await tryDirectExtraction(env.AI, pdfBytes, fileName);
+	const bytes = new Uint8Array(pdfBytes);
+	const t0 = Date.now();
 
-  if (directResult && hasSubstantialContent(directResult)) {
-    return {
-      fileName,
-      markdown: directResult,
-      length: directResult.length,
-      hasContent: true,
-      method: "toMarkdown",
-    };
-  }
+	// ---- 1. Classify: document type + per-page OCR routing (pure WASM) ----
+	const classification = classifyPdf(bytes);
+	const classifyMs = Date.now() - t0;
 
-  // Strategy 2: OCR via RapidOCR in Sandbox container
-  const ocrResult = await ocrPDF(env.Sandbox, pdfBytes);
+	// ---- 2. Native extraction pass: text pages + the 1-indexed OCR list ----
+	const t1 = Date.now();
+	const native = processPdf(bytes, { includePageMarkers: true });
+	const extractMs = Date.now() - t1;
 
-  if (ocrResult.error) {
-    // Log only truncated error to avoid leaking sensitive filesystem paths from sandbox stderr
-    const safeError = ocrResult.error.slice(0, 200);
-    console.error(`OCR error for ${fileName}: ${safeError}`);
-  }
+	const pages: PageExtraction[] = [];
+	let markdown = "";
+	let method: PDFExtractionResult["method"] = "native";
+	let ocrMs = 0;
 
-  const markdown = formatOCRResult(fileName, ocrResult.pages);
+	if (native.pagesNeedingOcr.length === 0) {
+		// Pure text PDF — extraction happened entirely in-Worker.
+		markdown = native.markdown ?? "";
+		if (!isSubstantial(markdown)) {
+			// Thin native output: try toMarkdown() before giving up (still no container).
+			const fallback = await tryToMarkdown(env.AI, pdfBytes, fileName);
+			if (fallback && isSubstantial(fallback)) {
+				markdown = fallback;
+				method = "toMarkdown";
+			}
+		}
+		pages.push({ page: 0, source: method });
+	} else {
+		// Mixed or scanned: OCR the flagged pages via vision, extract text pages natively.
+		const { images, unsupported } = await extractPageImages(bytes);
+		const ocrPages = native.pagesNeedingOcr.slice(0, EXTRACTION.maxOcrPages);
 
-  return {
-    fileName,
-    markdown,
-    length: markdown.length,
-    hasContent: markdown.trim().length > 0,
-    method: "ocr-fallback",
-  };
+		const ocrResults = await Promise.all(
+			ocrPages.map(async (pageNum): Promise<{ page: number; markdown: string; source: PageExtraction["source"]; note?: string }> => {
+				const image = images.get(pageNum);
+				if (!image) {
+					// Flagged for OCR but pixels aren't reachable (unsupported encoding).
+					const fallback = processPdf(bytes, { pages: [pageNum] });
+					const text = fallback.markdown ?? "";
+					return {
+						page: pageNum,
+						markdown: text,
+						source: "native",
+						note: text.trim()
+							? "flagged for OCR but native text was found"
+							: `no extractable page image${unsupported.find((u) => u.page === pageNum) ? ` (${unsupported.find((u) => u.page === pageNum)?.reason})` : ""}`,
+					};
+				}
+				const p0 = Date.now();
+				const { text } = await transcribePage(env.AI, image);
+				ocrMs += Date.now() - p0;
+				return { page: pageNum, markdown: text, source: "vision-ocr" };
+			}),
+		);
+
+		const ocrSet = new Set(ocrPages);
+		for (let p = 1; p <= native.pageCount; p++) {
+			if (ocrSet.has(p)) continue;
+			const perPage = processPdf(bytes, { pages: [p] });
+			if (perPage.markdown?.trim()) {
+				pages.push({ page: p, source: "native" });
+				markdown += `### Page ${p}\n\n${perPage.markdown}\n\n`;
+			}
+		}
+
+		for (const result of ocrResults) {
+			pages.push({ page: result.page, source: result.source, note: result.note });
+			markdown += `### Page ${result.page}\n\n${result.markdown}\n\n`;
+		}
+
+		// Label by what actually produced the pages; toMarkdown only wins if it
+		// replaced the content because everything above came up thin.
+		method = ocrResults.some((r) => r.source === "vision-ocr") ? "vision-ocr" : "native";
+		if (!isSubstantial(markdown)) {
+			const fallback = await tryToMarkdown(env.AI, pdfBytes, fileName);
+			if (fallback && isSubstantial(fallback)) {
+				markdown = fallback;
+				method = "toMarkdown";
+			}
+		}
+	}
+
+	markdown = markdown.trim();
+
+	return {
+		fileName,
+		markdown,
+		length: markdown.length,
+		hasContent: markdown.length > 0,
+		method,
+		pages,
+		classification: {
+			pdfType: classification.pdfType,
+			pageCount: classification.pageCount,
+			confidence: classification.confidence,
+		},
+		timing: {
+			classifyMs,
+			extractMs,
+			ocrMs,
+			totalMs: Date.now() - t0,
+		},
+	};
 }
 
 /**
- * Try direct PDF-to-markdown via toMarkdown().
- * Returns null if it fails, returns the markdown string otherwise.
+ * Whole-document PDF → markdown via Workers AI toMarkdown().
+ * Kept as a no-container fallback for text PDFs the native extractor can't read.
  */
-async function tryDirectExtraction(
-  ai: Ai,
-  pdfBytes: ArrayBuffer,
-  fileName: string,
-): Promise<string | null> {
-  try {
-    const results = await ai.toMarkdown([
-      {
-        name: fileName,
-        blob: new Blob([pdfBytes], { type: "application/pdf" }),
-      },
-    ]);
-
-    const result = results[0];
-    if (!result || result.format === "error") {
-      return null;
-    }
-
-    return result.data;
-  } catch {
-    return null;
-  }
+async function tryToMarkdown(ai: Ai, pdfBytes: ArrayBuffer, fileName: string): Promise<string | null> {
+	try {
+		const results = await ai.toMarkdown([
+			{
+				name: fileName,
+				blob: new Blob([pdfBytes], { type: "application/pdf" }),
+			},
+		]);
+		const result = results[0];
+		if (!result || result.format === "error") return null;
+		return result.data;
+	} catch {
+		return null;
+	}
 }
 
-/**
- * Check if toMarkdown() returned substantial content beyond just metadata.
- * Strips the metadata section and checks remaining content length.
- */
-function hasSubstantialContent(markdown: string): boolean {
-  // Remove the metadata section that toMarkdown always includes
-  const contentsMatch = markdown.match(/## Contents\s*\n([\s\S]*)/);
-  const contentsSection = contentsMatch?.[1] ?? "";
-
-  // Strip whitespace and page headers like "### Page 1\n\n"
-  const stripped = contentsSection.replace(/###\s+Page\s+\d+/g, "").trim();
-
-  return stripped.length >= EXTRACTION.minContentLength;
-}
-
-/**
- * Format OCR page results into a markdown document.
- */
-function formatOCRResult(
-  fileName: string,
-  pages: { page: number; text: string }[],
-): string {
-  const nonEmpty = pages.filter((p) => p.text.trim().length > 0);
-
-  if (nonEmpty.length === 0) {
-    return "";
-  }
-
-  const pageTexts = nonEmpty.map(
-    (p) => `### Page ${p.page}\n\n${p.text}`,
-  );
-
-  return `# ${fileName}\n\n## Contents\n\n${pageTexts.join("\n\n")}`;
+/** Substantial = beyond metadata/headers, above the configured threshold. */
+function isSubstantial(markdown: string | null): boolean {
+	if (!markdown) return false;
+	const stripped = markdown
+		.replace(/###\s+Page\s+\d+/g, "")
+		.replace(/<!--\s*Page\s+\d+\s*-->/g, "")
+		.trim();
+	return stripped.length >= EXTRACTION.minContentLength;
 }

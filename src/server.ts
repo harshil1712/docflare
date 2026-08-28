@@ -2,8 +2,6 @@ import handler from '@tanstack/react-start/server-entry'
 import { routeAgentRequest } from 'agents'
 import { ChatAgent } from './agent'
 
-// Re-export Sandbox DO class so Wrangler can discover it
-export { Sandbox } from '@cloudflare/sandbox'
 export { ChatAgent }
 
 // Authentication is handled by Cloudflare Access at the network layer.
