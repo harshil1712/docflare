@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { DocumentStatus, SidebarDocument } from '../components/Sidebar'
+import { useCallback, useEffect, useState } from 'react'
 import type { DocumentsResponse, IndexedDocument } from './documents'
 import { TIMEOUTS } from './config'
 
+export type DocumentStatus = 'indexing' | 'indexed' | 'failed' | 'delayed'
+
 interface UseDocumentsResult {
 	documents: IndexedDocument[]
-	sidebarDocuments: SidebarDocument[]
 	isLoading: boolean
 	error: string | null
 	refreshDocuments: () => Promise<void>
+	deleteDocument: (id: string) => Promise<void>
 }
 
 function hasPendingDocuments(documents: IndexedDocument[]): boolean {
@@ -51,16 +52,37 @@ export function useDocuments(): UseDocumentsResult {
 		}
 	}, [])
 
+	const deleteDocument = useCallback(
+		async (id: string) => {
+			// Optimistic removal; restore on failure.
+			const previous = documents
+			setDocuments((docs) => docs.filter((doc) => doc.id !== id))
+			try {
+				const response = await fetch(`/api/documents?id=${encodeURIComponent(id)}`, {
+					method: 'DELETE',
+				})
+				if (!response.ok) {
+					throw new Error(`Delete failed (${response.status})`)
+				}
+			} catch {
+				setDocuments(previous)
+				setError('Could not delete document.')
+			}
+		},
+		[documents],
+	)
+
 	useEffect(() => {
 		void refreshDocuments()
 	}, [refreshDocuments])
 
+	// Poll while anything is still indexing (the ingestion workflow updates
+	// status asynchronously; polling stops as soon as everything settles).
 	useEffect(() => {
 		if (!hasPendingDocuments(documents)) {
 			return
 		}
 
-		// Use bare setInterval/clearInterval instead of window.setInterval for SSR safety
 		const interval = setInterval(() => {
 			void refreshDocuments()
 		}, TIMEOUTS.documentPollIntervalMs)
@@ -70,23 +92,11 @@ export function useDocuments(): UseDocumentsResult {
 		}
 	}, [documents, refreshDocuments])
 
-	const sidebarDocuments = useMemo<SidebarDocument[]>(
-		() =>
-			documents.map((doc) => ({
-				id: doc.id,
-				name: doc.name,
-				size: doc.size,
-				status: doc.status,
-				statusUpdatedAt: doc.statusUpdatedAt,
-			})),
-		[documents]
-	)
-
 	return {
 		documents,
-		sidebarDocuments,
 		isLoading,
 		error,
 		refreshDocuments,
+		deleteDocument,
 	}
 }

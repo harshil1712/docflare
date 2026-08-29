@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { R2_PATHS, METADATA_PATH, TIMEOUTS } from '../../lib/config'
 import { formatFileSize } from '../../lib/documents'
+import { triggerAISearchSync } from '../../lib/ai-search-sync'
 
 function stripPrefix(value: string, prefix: string): string {
 	return value.startsWith(prefix) ? value.slice(prefix.length) : value
@@ -108,6 +109,10 @@ export const Route = createFileRoute('/api/documents')({
 							key: object.key,
 							status,
 							statusUpdatedAt: uploadedAt,
+							method:
+								metadata.method === 'vision-ocr' || metadata.method === 'native'
+									? metadata.method
+									: undefined,
 						}
 					}),
 				)
@@ -115,6 +120,57 @@ export const Route = createFileRoute('/api/documents')({
 				documents.sort((a, b) => b.statusUpdatedAt - a.statusUpdatedAt)
 
 				return Response.json({ documents })
+			},
+
+			// DELETE /api/documents?id=<markdown key> — removes the document
+			// (markdown + original + status metadata) and re-syncs the index.
+			DELETE: async ({ request, context }) => {
+				type ServerContext = { cf: { env: Env }; env?: Env }
+				const typedContext = context as unknown as ServerContext | undefined
+				const env = typedContext?.cf?.env ?? typedContext?.env
+
+				if (!env) {
+					return Response.json(
+						{ error: 'Missing worker env in request context' },
+						{ status: 500 },
+					)
+				}
+
+				const id = new URL(request.url).searchParams.get('id')
+				if (!id || !id.startsWith(R2_PATHS.documents)) {
+					return Response.json({ error: 'Missing document id.' }, { status: 400 })
+				}
+
+				// "documents/<base>.md" → base (timestamp-uuid-name; sanitized chars only)
+				const base = id
+					.slice(R2_PATHS.documents.length)
+					.replace(/\.md$/i, '')
+				if (!/^[a-zA-Z0-9._-]+$/.test(base)) {
+					return Response.json({ error: 'Invalid document id.' }, { status: 400 })
+				}
+
+				await Promise.allSettled([
+					env.DOCS_BUCKET.delete(id),
+					env.DOCS_BUCKET.delete(`${METADATA_PATH}${base}.md.json`),
+					env.DOCS_BUCKET.delete(`${R2_PATHS.originals}${base}`),
+				])
+
+				// Re-sync so AI Search drops the deleted chunks from the index.
+				try {
+					await triggerAISearchSync(
+						env as unknown as Env & {
+							CLOUDFLARE_ACCOUNT_ID?: string
+							AI_SEARCH_API_TOKEN?: string
+						},
+					)
+				} catch (err) {
+					console.error(
+						'AI Search sync after delete failed:',
+						err instanceof Error ? err.message : 'Unknown error',
+					)
+				}
+
+				return Response.json({ ok: true })
 			},
 		},
 	},

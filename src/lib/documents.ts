@@ -1,4 +1,4 @@
-import type { DocumentStatus } from '../components/Sidebar'
+import type { DocumentStatus } from './use-documents'
 
 export interface IndexedDocument {
 	id: string
@@ -8,6 +8,8 @@ export interface IndexedDocument {
 	key: string
 	status: DocumentStatus
 	statusUpdatedAt: number
+	/** How the document was extracted: native text (WASM) or vision OCR */
+	method?: 'native' | 'vision-ocr'
 }
 
 export interface DocumentsResponse {
