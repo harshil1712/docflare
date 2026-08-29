@@ -245,3 +245,58 @@ Two war stories from the batch:
 
 **Smoke test after all majors** (real app, vite dev, the same scanned certificate):
 `method: "vision-ocr"`, `status: "indexed"`, AI Search sync triggered. Pipeline intact.
+
+---
+
+## Milestone 5 — Durable ingestion on Cloudflare Workflows (2026-08-29)
+
+The synchronous pipeline had a structural problem hiding behind the success: extraction ran
+*inside the upload request*. A text PDF returns in milliseconds; a scanned page takes ~45–65s
+of vision inference. A 10-page scan = a 7-minute HTTP request, zero retries on a flaky vision
+call, and memory holding every page's image at once (`Promise.all` over OCR jobs — up to 20
+pages by config, against a 128MB Worker cap).
+
+The fix is Cloudflare Workflows — durable execution, one step per phase:
+
+```
+POST /api/upload ──► store original in R2 ──► INGESTION.create(params) ──► return "indexing" (ms)
+
+Workflow instance:
+  classify-extract      pdf-inspector WASM: routing + native text pages      [retry 3x]
+  ocr-page-N            one step PER page: fetch bytes → extract image →     [retry 3x, 5min timeout]
+                        transcribe → return markdown (never image bytes)
+  finalize              assemble + write documents/*.md                       [retry 3x]
+  trigger-sync          AI Search sync                                         [retry 3x]
+  wait-for-indexing     step.sleep 45s (free — hibernates, doesn't count as a step)
+  mark-indexed          flip meta/*.json to "indexed"
+```
+
+What this buys, concretely:
+
+- **Request latency decoupled from work**: upload returns in milliseconds; the UI's
+  existing "indexing → indexed" polling drives off the workflow's R2 side effects.
+- **Per-page retry semantics**: a rate-limited vision call retries 3× with exponential
+  backoff *for that page only*. An empty transcription is thrown as a retryable error;
+  a missing R2 original is a `NonRetryableError` (fail fast, don't retry the impossible).
+- **Durability**: Worker restarts resume from the last completed step — pages already
+  OCR'd are never re-billed.
+- **Bounded memory by construction**: each OCR step re-fetches the original from R2 and
+  holds exactly one page's image. The `Promise.all` fan-out is gone. A 30MP raw-pixel
+  guard (`maxRawPixels`) also stops FlateDecode images from materializing huge buffers.
+- **Truthful status**: "indexed" now means sync triggered *and* settled, not "we called
+  the API and hoped."
+
+Docs-checked implementation notes (worth keeping): the class extends
+`WorkflowEntrypoint<Env, Params>` from `cloudflare:workers`; `step.do(name, config, handler)` —
+config is the *second* argument; `step.sleep` cannot be nested inside a `step.do` callback;
+`NonRetryableError` comes from `cloudflare:workflows`; defaults are 5 retries / 10s
+exponential / 10-minute timeout if you don't configure steps.
+
+**Live verification** (real scanned certificate, local dev with remote bindings):
+upload → `indexing` in milliseconds, workflowId `b189ddd6…`; ~128 seconds later the markdown
+landed in R2 (perfect table transcription again) and meta flipped to `{"status":"indexed"}`.
+Note: locally-run workflow instances live in miniflare's engine, so the REST API reports
+`not_found` for them — the R2 side effects are the verification surface in dev.
+
+Unit tests grew to 8: routing on text/scanned fixtures, byte-identical JPEG extraction,
+native-text fallback, assembly interleaving/dropping.
