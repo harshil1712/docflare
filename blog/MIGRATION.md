@@ -300,3 +300,56 @@ Note: locally-run workflow instances live in miniflare's engine, so the REST API
 
 Unit tests grew to 8: routing on text/scanned fixtures, byte-identical JPEG extraction,
 native-text fallback, assembly interleaving/dropping.
+
+---
+
+## Milestone 6 — A simple, functional UI (2026-08-29)
+
+The old UI was two pages wearing a costume: a serif "Build the Index" hero with a document
+registry table, a separate chat route styled like an interrogation dossier ("QUERY",
+"[AWAITING_COMMAND]", noise texture, Instrument Serif at text-6xl). For a personal tool the
+functional core is four things: **upload, see indexing status, chat, delete.**
+
+The rewrite is one page on Cloudflare's Kumo component library:
+
+```
+┌──────────────┬────────────────────────────────┐
+│ Docflare     │                                │
+│ [Upload PDFs]│   (chat transcript, markdown)  │
+│              │                                │
+│ doc.pdf  ✓   │                                │
+│ scan.pdf ⏳  │  ┌───────────────────────┬───┐  │
+│ old.pdf  ✕   │  │ Ask about your docs… │ ↑ │  │
+│ 2/3 indexed  │  └───────────────────────┴───┘  │
+└──────────────┴────────────────────────────────┘
+```
+
+- Sidebar = the whole document manager: kumo `Button` upload, `Badge` status, `Loader` while
+  the ingestion workflow runs, OCR badge for vision-extracted docs, ghost delete button
+- Chat = user bubbles right, assistant markdown left, `InputArea` composer, Enter/Shift+Enter
+- Upload results and errors are Kumo toasts (`Toasty` + module-scope `createKumoToastManager`)
+- New `DELETE /api/documents` — removes markdown + original + status meta and re-syncs
+  AI Search so the index drops the chunks
+- Mobile: off-canvas sidebar with backdrop; devtools and web-font requests gone
+
+**Two war stories from shipping this:**
+
+1. **`useAgentChat` breaks SSR in agents ≥ 0.22.** It now fetches persisted chat history
+   (`/agents/chat-agent/default/get-messages`) during the initial render — including
+   server-side render — via `use(promise)`. That fetch cannot resolve inside the SSR worker,
+   so React streams "Switched to client rendering because the server rendering errored" and
+   the page dies blank. Fix: `getInitialMessages: typeof window === 'undefined' ? null :
+   undefined` — skip on the server, default fetch on hydration. (This was the unverified
+   chat-path runtime risk from the dependency majors, finally caught.)
+2. **vite 8.2's dev client is incompatible with the CF vite plugin.** `/@vite/client` ships
+   with an unreplaced `__SERVER_FORWARD_CONSOLE__` placeholder, so every page throws
+   `ReferenceError: __SERVER_FORWARD_CONSOLE__ is not defined` and hydration never starts.
+   No plugin option fixes it; pinned back to vite 7.3.6 + plugin-react 5.2 until upstream
+   catches up. Lesson: all the M4/M5 verification was curl-based — server-rendered paths can
+   be fully green while the browser side is entirely broken. **Always browser-verify after
+   tooling majors.**
+
+**Verification**: headless browser (agent-browser) — hydration confirmed by the client-side
+fetches firing (`/api/documents`, `/get-messages`), 0 page errors, buttons/textareas present;
+visual review done by sending the screenshot through a Workers AI vision model (gemma-4-26b),
+which confirmed the layout and reported "clean empty state, no defects."
