@@ -1,8 +1,9 @@
 import handler from '@tanstack/react-start/server-entry'
 import { routeAgentRequest } from 'agents'
 import { ChatAgent } from './agent'
+import { DocumentIngestion } from './workflows/ingestion'
 
-export { ChatAgent }
+export { ChatAgent, DocumentIngestion }
 
 // Authentication is handled by Cloudflare Access at the network layer.
 // The Worker assumes all incoming requests have already been authenticated.

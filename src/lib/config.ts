@@ -42,6 +42,19 @@ export const EXTRACTION = {
   visionReasoningEffort: "none" as const,
   /** Safety cap: max scanned pages OCR'd per document */
   maxOcrPages: 20,
+  /** Memory guard: skip raw-pixel decoding beyond this many pixels (≈ an A4 page at 400dpi RGB) */
+  maxRawPixels: 30_000_000,
+} as const;
+
+/** Workflow (durable ingestion) configuration */
+export const WORKFLOW = {
+  /** Per-page OCR step: retries + timeout */
+  ocrStep: {
+    retries: { limit: 3, delay: "10 seconds", backoff: "exponential" as const },
+    timeout: "5 minutes",
+  },
+  /** Wait for AI Search indexing after triggering sync, before declaring "indexed" */
+  indexingSettleDelay: "45 seconds",
 } as const;
 
 /** Timeout configuration (in milliseconds) */

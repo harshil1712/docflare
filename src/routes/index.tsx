@@ -21,7 +21,6 @@ interface UploadApiResult {
 
 interface UploadApiResponse {
   results: UploadApiResult[];
-  syncStatus: 'triggered' | 'skipped' | 'failed';
 }
 
 export const Route = createFileRoute("/")({ component: DocumentsPage });

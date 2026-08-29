@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
-import { extractTextFromPDF } from "./pdf-extract";
+import { describe, expect, it } from "vitest";
+import { classifyDocument, extractPageText, assembleMarkdown } from "./pdf-extract";
+import { extractPageImage } from "./pdf-images";
 
 /**
  * Hand-built PDF fixtures (structurally identical to what pdf-inspector sees
@@ -62,8 +63,6 @@ function buildTextPdf(): Uint8Array {
 function buildScannedPdf(): Uint8Array {
 	const jpeg = Buffer.from(TINY_JPEG_B64, "base64");
 	const stream = "q 612 0 0 300 0 400 cm /Im1 Do Q";
-	// Object 5 = image XObject: header string + raw JPEG bytes + stream close,
-	// pre-concatenated because the stream is binary.
 	const imageObject = new Uint8Array(
 		Buffer.concat([
 			Buffer.from(
@@ -83,39 +82,78 @@ function buildScannedPdf(): Uint8Array {
 	]);
 }
 
-function mockEnv() {
-	return {
-		AI: {
-			run: vi.fn(async () => ({
-				choices: [{ message: { content: "INVOICE #42\n\nTotal: $9.99" } }],
-				usage: { total_tokens: 120 },
-			})),
-		},
-	} as unknown as Parameters<typeof extractTextFromPDF>[0];
-}
+describe("classifyDocument", () => {
+	it("routes text PDFs entirely to native extraction", async () => {
+		const routing = await classifyDocument(buildTextPdf());
 
-describe("extractTextFromPDF", () => {
-	it("extracts text-layer PDFs natively with zero model calls", async () => {
-		const env = mockEnv();
-		const bytes = buildTextPdf();
-		const result = await extractTextFromPDF(env, bytes.buffer as ArrayBuffer, "text.pdf");
-
-		expect(result.method).toBe("native");
-		expect(result.hasContent).toBe(true);
-		expect(result.markdown).toContain("text-based test PDF");
-		expect(result.classification?.pdfType).toBe("TextBased");
-		expect(env.AI.run).not.toHaveBeenCalled();
+		expect(routing.pdfType).toBe("TextBased");
+		expect(routing.pagesNeedingOcr).toEqual([]);
+		expect(routing.nativePages).toHaveLength(1);
+		expect(routing.nativePages[0].markdown).toContain("text-based test PDF");
 	});
 
-	it("routes scanned PDFs to vision OCR via the AI binding", async () => {
-		const env = mockEnv();
-		const bytes = buildScannedPdf();
-		const result = await extractTextFromPDF(env, bytes.buffer as ArrayBuffer, "scan.pdf");
+	it("routes scanned PDFs to the OCR list with no native pages", async () => {
+		const routing = await classifyDocument(buildScannedPdf());
 
-		expect(result.method).toBe("vision-ocr");
-		expect(result.markdown).toContain("INVOICE #42");
-		expect(env.AI.run).toHaveBeenCalledTimes(1);
-		expect(result.pages?.[0]?.source).toBe("vision-ocr");
-		expect(result.classification?.pdfType).toBe("Scanned");
+		expect(routing.pdfType).toBe("Scanned");
+		expect(routing.pagesNeedingOcr).toEqual([1]);
+		expect(routing.nativePages).toEqual([]);
 	});
 });
+
+describe("extractPageImage", () => {
+	it("extracts the embedded JPEG of a scanned page byte-identical", async () => {
+		const { image, reason } = await extractPageImage(buildScannedPdf(), 1);
+
+		expect(reason).toBeUndefined();
+		expect(image).not.toBeNull();
+		expect(image!.mime).toBe("image/jpeg");
+		expect(image!.bytes).toBeInstanceOf(Uint8Array);
+		expect(Buffer.from(image!.bytes).equals(Buffer.from(TINY_JPEG_B64, "base64"))).toBe(true);
+	});
+
+	it("returns a reason for pages without images", async () => {
+		const { image, reason } = await extractPageImage(buildTextPdf(), 1);
+
+		expect(image).toBeNull();
+		expect(reason).toBeTruthy();
+	});
+});
+
+describe("extractPageText (fallback for flagged pages without pixels)", () => {
+	it("extracts native text when present", async () => {
+		const text = await extractPageText(buildTextPdf(), 1);
+		expect(text).toContain("text-based test PDF");
+	});
+});
+
+describe("assembleMarkdown", () => {
+	it("interleaves native and OCR pages in page order", () => {
+		const native = [{ page: 1, markdown: "First page text" }];
+		const ocr = [{ page: 2, markdown: "OCR'd second page" }];
+
+		const md = assembleMarkdown(native, ocr);
+
+		expect(md).toContain("### Page 1");
+		expect(md.indexOf("First page text")).toBeLessThan(md.indexOf("OCR'd second page"));
+		expect(md).toContain("### Page 2");
+	});
+
+	it("returns bare markdown for a single native page one document", () => {
+		const md = assembleMarkdown([{ page: 1, markdown: "Just text" }], []);
+		expect(md).toBe("Just text");
+	});
+
+	it("drops empty pages but keeps the sequence", () => {
+		const md = assembleMarkdown(
+			[{ page: 1, markdown: "text" }],
+			[{ page: 2, markdown: "" }],
+		);
+		expect(md).toContain("### Page 1");
+		expect(md).not.toContain("### Page 2");
+	});
+});
+
+// Vision transcription is exercised through the workflow's env.AI binding in
+// production; its unit behavior (reasoning_effort=none, message shape) is covered
+// by the live certificate test documented in blog/MIGRATION.md.

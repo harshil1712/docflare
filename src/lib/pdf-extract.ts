@@ -1,21 +1,21 @@
 /**
- * PDF text extraction — fully in-Worker, no containers, no fallback backends:
+ * PDF extraction primitives — fully in-Worker, no containers, no fallback backends.
+ * These are the composable pieces the ingestion workflow drives as durable steps:
  *
- * 1. Classify (pdf-inspector WASM, ~1ms): TextBased / Scanned / Mixed, per page.
- * 2. Text pages: native extraction (pdf-inspector WASM, in-Worker, 0ms).
- * 3. Scanned pages: extract the embedded page image (pdf-lib) and OCR it with a
- *    Workers AI vision model (inference on Cloudflare GPUs — stays in-account).
+ * 1. classifyDocument (pdf-inspector WASM, ~1ms): TextBased / Scanned / Mixed
+ *    + the per-page OCR routing list.
+ * 2. extractNativePages: text pages' markdown (native WASM extraction, 0ms).
+ * 3. pdf-images.extractPageImage: one scanned page's embedded image (pdf-lib).
+ * 4. vision.transcribePage: Workers AI vision model OCRs it (Cloudflare GPUs).
  *
- * Replaces the old two-strategy flow that shipped scanned PDFs to a RapidOCR
- * Sandbox container. Pages whose pixels can't be reached (unsupported image
- * encodings) get a note, not a fallback service.
+ * The old monolithic extractTextFromPDF ran all of this inside one request —
+ * it is now the DocumentIngestion workflow (src/workflows/ingestion.ts), one
+ * bounded-memory step per phase.
  */
 
 import wasmModule from "@firecrawl/pdf-inspector-wasm/pdf_inspector_wasm_bg.wasm";
 import { classifyPdf, processPdf, initSync } from "@firecrawl/pdf-inspector-wasm";
 import { EXTRACTION } from "./config";
-import { extractPageImages } from "./pdf-images";
-import { transcribePage } from "./vision";
 
 /**
  * Initialize the WASM classifier. The static .wasm import is bundler-native on
@@ -33,135 +33,98 @@ async function initWasm() {
 }
 
 let wasmReady: Promise<void> | null = null;
-function ensureWasm(): Promise<void> {
-	wasmReady ??= (async () => initWasm())();
+export function ensureWasm(): Promise<void> {
+	wasmReady ??= initWasm();
 	return wasmReady;
 }
 
-export interface PageExtraction {
-	page: number;
-	source: "native" | "vision-ocr";
-	note?: string;
-}
-
-export interface PDFExtractionResult {
-	fileName: string;
-	markdown: string;
-	/** Number of characters in the extracted text */
-	length: number;
-	/** Whether the extraction returned meaningful content */
-	hasContent: boolean;
-	/** Which extraction strategy produced the final markdown */
-	method: "native" | "vision-ocr";
-	/** Per-page provenance (present when the document needed routing) */
-	pages?: PageExtraction[];
+export interface DocumentRouting {
 	/** Document-level classification from pdf-inspector */
-	classification?: {
-		pdfType: string;
-		pageCount: number;
-		confidence: number;
-	};
-	/** Wall-clock timing per stage (ms) */
-	timing?: { classifyMs: number; extractMs: number; ocrMs: number; totalMs: number };
+	pdfType: string;
+	pageCount: number;
+	confidence: number;
+	/** 1-indexed page numbers that need OCR (router's verdict, from processPdf) */
+	pagesNeedingOcr: number[];
+	/**
+	 * Text pages' markdown, split by page. For mixed documents this covers the
+	 * non-scanned pages; for pure text documents, every page.
+	 */
+	nativePages: { page: number; markdown: string }[];
+	/** True when the document had more OCR pages than the safety cap allows */
+	ocrPagesTruncated: boolean;
 }
 
-interface ExtractionEnv {
-	AI: Ai;
-}
-
-export async function extractTextFromPDF(
-	env: ExtractionEnv,
-	pdfBytes: ArrayBuffer,
-	fileName: string,
-): Promise<PDFExtractionResult> {
+/**
+ * Classify the document and split out the text pages' native markdown.
+ * One WASM pass (processPdf) does both; classifyPdf adds doc-level typing.
+ */
+export async function classifyDocument(pdfBytes: Uint8Array): Promise<DocumentRouting> {
 	await ensureWasm();
-	const bytes = new Uint8Array(pdfBytes);
-	const t0 = Date.now();
 
-	// ---- 1. Classify: document type + per-page OCR routing (pure WASM) ----
-	const classification = classifyPdf(bytes);
-	const classifyMs = Date.now() - t0;
+	const classification = classifyPdf(pdfBytes);
+	const native = processPdf(pdfBytes, { includePageMarkers: true });
 
-	// ---- 2. Native extraction pass: text pages + the 1-indexed OCR list ----
-	const t1 = Date.now();
-	const native = processPdf(bytes, { includePageMarkers: true });
-	const extractMs = Date.now() - t1;
+	const ocrPages = native.pagesNeedingOcr;
+	const capped = ocrPages.slice(0, EXTRACTION.maxOcrPages);
+	const ocrSet = new Set(capped);
 
-	const pages: PageExtraction[] = [];
-	let markdown = "";
-	let method: PDFExtractionResult["method"] = "native";
-	let ocrMs = 0;
-
-	if (native.pagesNeedingOcr.length === 0) {
-		// Pure text PDF — extraction happened entirely in-Worker.
-		markdown = native.markdown ?? "";
-		pages.push({ page: 0, source: "native" });
-	} else {
-		// Mixed or scanned: OCR the flagged pages via vision, extract text pages natively.
-		const { images, unsupported } = await extractPageImages(bytes);
-		const ocrPages = native.pagesNeedingOcr.slice(0, EXTRACTION.maxOcrPages);
-
-		const ocrResults = await Promise.all(
-			ocrPages.map(async (pageNum): Promise<{ page: number; markdown: string; source: PageExtraction["source"]; note?: string }> => {
-				const image = images.get(pageNum);
-				if (!image) {
-					// Flagged for OCR but pixels aren't reachable (unsupported encoding).
-					const fallback = processPdf(bytes, { pages: [pageNum] });
-					const text = fallback.markdown ?? "";
-					return {
-						page: pageNum,
-						markdown: text,
-						source: "native",
-						note: text.trim()
-							? "flagged for OCR but native text was found"
-							: `no extractable page image${unsupported.find((u) => u.page === pageNum) ? ` (${unsupported.find((u) => u.page === pageNum)?.reason})` : ""}`,
-					};
-				}
-				const p0 = Date.now();
-				const { text } = await transcribePage(env.AI, image);
-				ocrMs += Date.now() - p0;
-				return { page: pageNum, markdown: text, source: "vision-ocr" };
-			}),
-		);
-
-		const ocrSet = new Set(ocrPages);
-		for (let p = 1; p <= native.pageCount; p++) {
-			if (ocrSet.has(p)) continue;
-			const perPage = processPdf(bytes, { pages: [p] });
-			if (perPage.markdown?.trim()) {
-				pages.push({ page: p, source: "native" });
-				markdown += `### Page ${p}\n\n${perPage.markdown}\n\n`;
+	// Split the full native markdown into per-page chunks on the page markers
+	// processPdf emits (<!-- Page N -->) when includePageMarkers is on.
+	const nativePages: { page: number; markdown: string }[] = [];
+	const markdown = native.markdown ?? "";
+	if (markdown.trim()) {
+		const parts = markdown.split(/<!--\s*Page\s+(\d+)\s*-->/);
+		// split with a capturing group alternates [before, n1, text1, n2, text2, ...]
+		if (parts.length === 1) {
+			nativePages.push({ page: 1, markdown: markdown.trim() });
+		} else {
+			for (let i = 1; i < parts.length; i += 2) {
+				const page = Number(parts[i]);
+				if (ocrSet.has(page)) continue; // OCR pages: markdown comes from vision
+				const text = (parts[i + 1] ?? "").trim();
+				if (text) nativePages.push({ page, markdown: text });
 			}
 		}
-
-		for (const result of ocrResults) {
-			pages.push({ page: result.page, source: result.source, note: result.note });
-			markdown += `### Page ${result.page}\n\n${result.markdown}\n\n`;
-		}
-
-		// Label by what actually produced the pages.
-		method = ocrResults.some((r) => r.source === "vision-ocr") ? "vision-ocr" : "native";
 	}
 
-	markdown = markdown.trim();
-
 	return {
-		fileName,
-		markdown,
-		length: markdown.length,
-		hasContent: markdown.length > 0,
-		method,
-		pages,
-		classification: {
-			pdfType: classification.pdfType,
-			pageCount: classification.pageCount,
-			confidence: classification.confidence,
-		},
-		timing: {
-			classifyMs,
-			extractMs,
-			ocrMs,
-			totalMs: Date.now() - t0,
-		},
+		pdfType: classification.pdfType,
+		pageCount: classification.pageCount,
+		confidence: classification.confidence,
+		pagesNeedingOcr: capped,
+		nativePages,
+		ocrPagesTruncated: ocrPages.length > capped.length,
 	};
+}
+
+/**
+ * Native text extraction for a single flagged page — the fallback when a page
+ * is marked for OCR but has no reachable pixels (classifier over-flagging or
+ * unsupported image encoding).
+ */
+export async function extractPageText(pdfBytes: Uint8Array, pageNum: number): Promise<string> {
+	await ensureWasm();
+	const perPage = processPdf(pdfBytes, { pages: [pageNum] });
+	return perPage.markdown ?? "";
+}
+
+/** Assemble the final document markdown in page order. */
+export function assembleMarkdown(
+	nativePages: { page: number; markdown: string }[],
+	ocrPages: { page: number; markdown: string; note?: string }[],
+): string {
+	const pages = [
+		...nativePages.map((p) => ({ ...p, source: "native" as const, note: undefined })),
+		...ocrPages.map((p) => ({ ...p, source: "vision-ocr" as const })),
+	].sort((a, b) => a.page - b.page);
+
+	if (pages.length === 0) return "";
+	if (pages.length === 1 && pages[0].page === 1 && pages[0].source === "native") {
+		return pages[0].markdown.trim();
+	}
+
+	return pages
+		.map((p) => `### Page ${p.page}\n\n${p.markdown.trim()}`)
+		.filter((s) => s.replace(/###\s+Page\s+\d+\s*\n*/g, "").trim().length > 0)
+		.join("\n\n");
 }

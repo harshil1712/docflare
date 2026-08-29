@@ -24,6 +24,13 @@
       }
     ]
   },
+  "workflows": [
+    {
+      "name": "docflare-ingestion",
+      "binding": "INGESTION",
+      "class_name": "DocumentIngestion"
+    }
+  ],
   "migrations": [
     {
       "new_sqlite_classes": ["ChatAgent"],
